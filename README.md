@@ -23,3 +23,8 @@ Gilt für `scripts/story.py` und alle von Hand gebauten Stories:
 - Bild vollständig zeigen (kein Zoom, der Ränder abschneidet). Kein Bild-Fade-in bei Sekunde 0 (sonst ist die Vorschau schwarz).
 - Handle oder Website nicht an den Rand schreiben; Links nur als Link-Sticker.
 - Neue Story-Varianten vorher als Vorschau mit eingezeichneten Zonen prüfen.
+
+## Reels als Story (Tobias, 01.01.2027)
+- Zu einem Reel nimmt `scripts/story.py` immer das echte Video mit Originalton, bildfüllend, höchstens 59 s. Nie nur das Vorschaubild.
+- Ein schwarzer Anfang wird abgeschnitten; beginnt das Ergebnis trotzdem schwarz, wird keine Story gebaut.
+- Fehlt die Video-Adresse, gibt es keine Story statt eines Standbilds.
