@@ -5,7 +5,9 @@ Instagram-Beitrag der Villa Palmera, der noch keine Story hat.
 Ablauf (GitHub Actions, .github/workflows/story.yml):
   1. Beiträge vom Worker holen: https://meta.tobias-lagmoeller.workers.dev/oeffentlich/beitraege.json
   2. Neuesten Beitrag (max. 3 Tage alt) ohne Story wählen, der noch nicht in stories/fertig.json steht
-  3. Bilder laden, Musik (noch nicht/am längsten nicht benutzt) aus musik.json von Google Drive laden
+  3a. Reel/Video: das ECHTE Video mit Originalton übernehmen (nie nur das Vorschaubild),
+      schwarzen Anfang abschneiden, max. 59 s
+  3b. Foto-Beitrag: Bilder laden, Musik (noch nicht/am längsten nicht benutzt) aus musik.json von Google Drive laden
   4. Video bauen -> stories/<datum>-<post_id>.mp4, Eintrag in stories/fertig.json
   5. Der Worker „meta“ veröffentlicht die Story danach selbst (IG + FB, max. 1 pro Tag).
 """
@@ -14,7 +16,8 @@ from datetime import datetime, timezone, timedelta
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 
 W, H = 1080, 1920
-DAUER = 12          # Sekunden je Story
+DAUER = 12          # Sekunden je Story (nur Foto-Beiträge)
+MAX_REEL = 59       # Instagram-Stories: höchstens 60 s
 MAX_ALTER_TAGE = 3
 WORKER = 'https://meta.tobias-lagmoeller.workers.dev/oeffentlich/beitraege.json'
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -142,6 +145,45 @@ def video_bauen(bilder, musik, titel, ausgabe, tmp):
                     '-c:a', 'aac', '-b:a', '160k', '-ar', '44100', '-movflags', '+faststart', ausgabe], check=True)
 
 
+def schwarzer_anfang(src):
+    """Sekunden Schwarz am Anfang (0, wenn das Video sofort mit Bild startet)."""
+    r = subprocess.run(['ffmpeg', '-hide_banner', '-t', '5', '-i', src, '-vf', 'blackdetect=d=0.03:pic_th=0.97:pix_th=0.10',
+                        '-an', '-f', 'null', '-'], capture_output=True, text=True)
+    for a, e in re.findall(r'black_start:\s*([\d.]+)\s+black_end:\s*([\d.]+)', r.stderr):
+        if float(a) < 0.05:
+            return float(e)
+    return 0.0
+
+
+def reel_story(src, ausgabe):
+    """Story aus dem echten Reel: 1080x1920, Originalton, kein schwarzes erstes Bild."""
+    info = json.loads(subprocess.run(['ffprobe', '-v', 'error', '-show_streams', '-show_format', '-of', 'json', src],
+                                     capture_output=True, text=True, check=True).stdout)
+    hat_ton = any(x['codec_type'] == 'audio' for x in info['streams'])
+    start = schwarzer_anfang(src)
+    if start:
+        start += 0.7  # auch die Aufblendung überspringen, sonst ist das erste Bild zu dunkel
+    dauer = min(float(info['format']['duration']) - start, MAX_REEL)
+    if dauer < 3:
+        sys.exit(f'Video zu kurz oder fast nur schwarz ({dauer:.1f} s).')
+    # 9:16 füllt das Bild ganz; andere Formate stehen vollständig vor unscharfem Hintergrund
+    filt = (f'[0:v]split[a][b];'
+            f'[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=40:2,eq=brightness=-0.2[bg];'
+            f'[b]scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos[fg];'
+            f'[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p[v]')
+    cmd = ['ffmpeg', '-y', '-loglevel', 'error', '-ss', f'{start:.3f}', '-i', src]
+    if not hat_ton:
+        cmd += ['-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo']
+    cmd += ['-filter_complex', filt, '-map', '[v]', '-map', '0:a:0' if hat_ton else '1:a', '-t', f'{dauer:.3f}',
+            '-c:v', 'libx264', '-profile:v', 'high', '-crf', '20', '-maxrate', '8M', '-bufsize', '16M',
+            '-g', '60', '-bf', '0', '-preset', 'medium', '-c:a', 'aac', '-b:a', '160k', '-ar', '44100', '-ac', '2',
+            '-movflags', '+faststart', ausgabe]
+    subprocess.run(cmd, check=True)
+    if schwarzer_anfang(ausgabe) > 0:
+        os.remove(ausgabe)
+        sys.exit('Abbruch: Story würde mit schwarzem Bild beginnen.')
+
+
 def main():
     fertig_pfad = os.path.join(ROOT, 'stories', 'fertig.json')
     fertig = json.load(open(fertig_pfad)) if os.path.exists(fertig_pfad) else []
@@ -168,31 +210,41 @@ def main():
         print('Kein neuer Beitrag ohne Story.')
         return
 
-    # Musik: noch nie benutzt zuerst, sonst die am längsten nicht benutzte
-    genutzt = {}
-    for i, x in enumerate(fertig):
-        genutzt[x.get('musik')] = i
-    musik.sort(key=lambda m: (m['titel'] in genutzt, genutzt.get(m['titel'], -1)))  # unbenutzte in Listen-Reihenfolge
+    titel = ueberschrift(kandidat.get('text'))
+    datum = jetzt.strftime('%Y-%m-%d')
+    name = f'stories/{datum}-{kandidat["id"]}.mp4'
 
-    with tempfile.TemporaryDirectory() as tmp:
-        bilder = []
-        for i, u in enumerate([u for u in kandidat['bilder'] if u][:3]):
-            p = f'{tmp}/b{i}.jpg'
-            lade(u, p)
-            bilder.append(p)
-        if not bilder:
-            sys.exit('Keine Bilder im Beitrag.')
-        wahl = None
-        for m in musik:
-            if drive_download(m['drive'], f'{tmp}/musik.mp3'):
-                wahl = m
-                break
-        if not wahl:
-            sys.exit('Keine Musik ladbar (Drive-Ordner „Musik“ für „Jeder mit dem Link“ freigegeben?)')
-        titel = ueberschrift(kandidat.get('text'))
-        datum = jetzt.strftime('%Y-%m-%d')
-        name = f'stories/{datum}-{kandidat["id"]}.mp4'
-        video_bauen(bilder, f'{tmp}/musik.mp3', titel, os.path.join(ROOT, name), tmp)
+    if kandidat.get('typ') == 'VIDEO':
+        # Reel: nur mit dem echten Video. Fehlt es, lieber keine Story als ein Standbild.
+        if not kandidat.get('video'):
+            sys.exit(f'Reel {kandidat["id"]} ohne Video-Adresse: keine Story gebaut.')
+        with tempfile.TemporaryDirectory() as tmp:
+            lade(kandidat['video'], f'{tmp}/reel.mp4')
+            reel_story(f'{tmp}/reel.mp4', os.path.join(ROOT, name))
+        wahl = {'titel': 'Originalton Reel'}
+    else:
+        # Musik: noch nie benutzt zuerst, sonst die am längsten nicht benutzte
+        genutzt = {}
+        for i, x in enumerate(fertig):
+            genutzt[x.get('musik')] = i
+        musik.sort(key=lambda m: (m['titel'] in genutzt, genutzt.get(m['titel'], -1)))  # unbenutzte in Listen-Reihenfolge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bilder = []
+            for i, u in enumerate([u for u in kandidat['bilder'] if u][:3]):
+                p = f'{tmp}/b{i}.jpg'
+                lade(u, p)
+                bilder.append(p)
+            if not bilder:
+                sys.exit('Keine Bilder im Beitrag.')
+            wahl = None
+            for m in musik:
+                if drive_download(m['drive'], f'{tmp}/musik.mp3'):
+                    wahl = m
+                    break
+            if not wahl:
+                sys.exit('Keine Musik ladbar (Drive-Ordner „Musik“ für „Jeder mit dem Link“ freigegeben?)')
+            video_bauen(bilder, f'{tmp}/musik.mp3', titel, os.path.join(ROOT, name), tmp)
 
     fertig.append({'post_id': kandidat['id'], 'titel': titel, 'video': name, 'musik': wahl['titel'],
                    'erstellt': jetzt.strftime('%Y-%m-%dT%H:%M:%SZ'), 'link': kandidat.get('link')})
